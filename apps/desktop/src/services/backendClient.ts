@@ -7,6 +7,7 @@ import type {
   ConversationSummary,
   ProgressSnapshot,
   StreamEvent,
+  FileMetadata,
 } from "../types/api";
 
 interface NativeCommandError {
@@ -136,6 +137,32 @@ export async function getConversation(conversationId: string): Promise<Conversat
 export async function getAnalysisProgress(requestId: string): Promise<ProgressSnapshot> {
   try {
     return await invoke<ProgressSnapshot>("get_analysis_progress", { requestId });
+  } catch (error) {
+    throw normalizeBackendError(error);
+  }
+}
+
+export async function platformRequest<T>(method: "GET" | "POST" | "PUT" | "DELETE", path: string, body?: unknown): Promise<T> {
+  try {
+    return await invoke<T>("platform_request", { method, path, body });
+  } catch (error) {
+    throw normalizeBackendError(error);
+  }
+}
+export function fileDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => typeof reader.result === "string" ? resolve(reader.result) : reject(new Error("Could not read file"));
+    reader.onerror = () => reject(new Error("Could not read file"));
+    reader.readAsDataURL(file);
+  });
+}
+export async function uploadAttachment(file: File): Promise<FileMetadata> {
+  const data = await fileDataUrl(file);
+  try {
+    return await invoke<FileMetadata>("upload_attachment", {
+      filename: file.name, mime: file.type || "application/octet-stream", dataBase64: data.split(",", 2)[1],
+    });
   } catch (error) {
     throw normalizeBackendError(error);
   }

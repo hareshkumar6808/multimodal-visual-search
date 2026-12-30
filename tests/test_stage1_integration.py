@@ -53,7 +53,7 @@ def integrated_client(
         RuleRouter(),
         ProviderRegistry([provider]),
     )
-    return TestClient(create_app(service)), provider
+    return TestClient(create_app(service, require_auth=False)), provider
 
 
 @pytest.mark.parametrize(

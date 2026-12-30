@@ -25,6 +25,8 @@ from services.orchestrator.execution.engine import (
 from services.orchestrator.experts import SUGGESTIONS
 from services.orchestrator.intent import classify_intent
 from services.orchestrator.perception import PerceptionAdapter
+from services.orchestrator.platform_context import capture_override
+from services.orchestrator.platform_context import local_only as platform_local_only
 from services.orchestrator.progress import ProgressStore
 from services.orchestrator.prompting import build_prompt
 from services.orchestrator.providers.registry import ProviderRegistry
@@ -134,6 +136,8 @@ class Orchestrator:
             conversation_id=payload.conversation_id,
             query=payload.query,
             context=payload.context,
+            expert_selection=payload.expert_selection,
+            attachment_ids=payload.attachment_ids,
             route_decision=payload.route_decision,
             tool_input=payload.tool_input,
         )
@@ -228,6 +232,16 @@ class Orchestrator:
         message_id = str(uuid4())
 
         route_v2 = self._execution_route(expert_route, payload)
+        if not image_bytes:
+            # Text-only turns must not send a fabricated image or run tools on empty OCR.
+            route_v2 = replace(
+                route_v2, send_pixels=False, execution_mode="cloud_text", requested_tool=None
+            )
+        elif capture_override.get() is not None and route_v2.execution_mode not in {
+            "direct",
+            "tool",
+        }:
+            route_v2 = replace(route_v2, send_pixels=True, execution_mode="cloud_vision")
         decision, policy = self.execution.adapt(route_v2, expert_route.expert.name)
         local_result = self.execution.execute_local(
             decision,
@@ -259,7 +273,7 @@ class Orchestrator:
                     expert=expert_route.expert.name,
                     provider=None,
                     reason_code=f"{local_result.kind.upper()}_EXECUTION",
-                    **self._stage2_route_fields(expert_route),
+                    **self._stage2_route_fields(expert_route, decision),
                 ),
                 trace=trace,
                 metrics=Metrics(
@@ -272,6 +286,7 @@ class Orchestrator:
                     **local_result.metrics,
                 ),
             )
+            response.region_summaries = _regions(mir)
             self.conversations.append_exchange(
                 conversation_id,
                 payload.query or "",
@@ -304,7 +319,7 @@ class Orchestrator:
                     expert=expert_route.expert.name,
                     provider=None,
                     reason_code="EMPTY_QUERY_LOCAL_SUGGESTIONS",
-                    **self._stage2_route_fields(expert_route),
+                    **self._stage2_route_fields(expert_route, decision),
                 ),
                 trace=trace,
                 metrics=Metrics(
@@ -317,6 +332,7 @@ class Orchestrator:
                     **self._router_metric_fields(expert_route),
                 ),
             )
+            response.region_summaries = _regions(mir)
             self.conversations.append_exchange(
                 conversation_id,
                 payload.query or "",
@@ -336,8 +352,12 @@ class Orchestrator:
             specialized_policy=policy.prompt_fragment,
         )
         prefer_cloud = decision.execution_mode.startswith("cloud")
-        local_only = "local_only" in mir.privacy_flags or bool(mir.context.get("local_only", False))
-        image_required = decision.send_pixels
+        local_only = (
+            platform_local_only.get()
+            or bool(mir.privacy_flags)
+            or bool(mir.context.get("local_only", False))
+        )
+        image_required = decision.send_pixels and bool(image_bytes)
         ranked_candidates = [
             provider.name
             for provider in self.providers.ranked(
@@ -428,7 +448,7 @@ class Orchestrator:
                 reason_code=expert_route.reason_code,
                 ranked_provider_candidates=ranked_candidates,
                 provider_policy_reason=provider_policy_reason,
-                **self._stage2_route_fields(expert_route),
+                **self._stage2_route_fields(expert_route, decision),
             ),
             trace=trace,
             metrics=Metrics(
@@ -441,6 +461,7 @@ class Orchestrator:
                 **self._router_metric_fields(expert_route),
             ),
         )
+        response.region_summaries = _regions(mir)
         self.conversations.append_exchange(
             conversation_id,
             payload.query or "",
@@ -453,7 +474,9 @@ class Orchestrator:
         return response
 
     @staticmethod
-    def _stage2_route_fields(route: ExpertRoute | RouterRouteDecision) -> dict[str, object]:
+    def _stage2_route_fields(
+        route: ExpertRoute | RouterRouteDecision, decision: ExecutionRouteDecision | None = None
+    ) -> dict[str, object]:
         if not isinstance(route, RouterRouteDecision):
             return {}
         return {
@@ -462,8 +485,8 @@ class Orchestrator:
             "routing_confidence": route.routing_confidence,
             "router_source": route.router_source,
             "fallback_used": route.fallback_used,
-            "execution_mode": route.execution_mode,
-            "send_pixels": route.send_pixels,
+            "execution_mode": decision.execution_mode if decision else route.execution_mode,
+            "send_pixels": decision.send_pixels if decision else route.send_pixels,
             "requested_tool": route.requested_tool,
         }
 
@@ -589,6 +612,8 @@ class Orchestrator:
                 conversation_id=conversation_id,
                 query=payload.query,
                 context=payload.context,
+                expert_selection=payload.expert_selection,
+                attachment_ids=payload.attachment_ids,
                 route_decision=payload.route_decision,
                 tool_input=payload.tool_input,
             )
@@ -610,6 +635,16 @@ class Orchestrator:
             else self.router.route(mir, intent)
         )
         route_v2 = self._execution_route(expert_route, payload)
+        if not image_bytes:
+            # Text-only turns must not send a fabricated image or run tools on empty OCR.
+            route_v2 = replace(
+                route_v2, send_pixels=False, execution_mode="cloud_text", requested_tool=None
+            )
+        elif capture_override.get() is not None and route_v2.execution_mode not in {
+            "direct",
+            "tool",
+        }:
+            route_v2 = replace(route_v2, send_pixels=True, execution_mode="cloud_vision")
         decision, policy = self.execution.adapt(route_v2, expert_route.expert.name)
         local = self.execution.execute_local(
             decision,
@@ -618,17 +653,47 @@ class Orchestrator:
             tool_input=self._tool_input(decision, mir, payload),
         )
         if local.kind != "provider":
+            response = AnalyzeResponse(
+                request_id=payload.request_id,
+                conversation_id=payload.conversation_id,
+                message_id=str(uuid4()),
+                answer=local.answer,
+                mir_summary=MIRSummary(
+                    primary_modality=mir.primary_modality, confidence=mir.overall_confidence
+                ),
+                route=RouteInfo(
+                    intent=intent,
+                    expert=expert_route.expert.name,
+                    provider=None,
+                    reason_code=f"{local.kind.upper()}_EXECUTION",
+                    **self._stage2_route_fields(expert_route, decision),
+                ),
+                trace=[TraceEvent(stage=local.kind, status="complete")],
+                metrics=Metrics(
+                    latency_ms=round(next(iter(local.metrics.values()), 0)),
+                    perception_ms=0,
+                    routing_ms=0,
+                    provider_ms=0,
+                    cloud_image_uploaded=False,
+                    api_calls=0,
+                    **local.metrics,
+                ),
+                region_summaries=_regions(mir),
+            )
+            self.conversations.append_exchange(
+                payload.conversation_id,
+                payload.query,
+                local.answer or "",
+                response,
+                user_has_image=False,
+                assistant_id=response.message_id or str(uuid4()),
+            )
             yield {
                 "type": f"{local.kind}_result",
-                "text": local.answer or "",
-                "tool_result": local.tool_result,
-                "metrics": {**local.metrics, "api_calls": 0},
+                "text": response.answer or "",
+                "metrics": response.metrics.model_dump(),
             }
-            yield {
-                "type": "done",
-                "text": local.answer or "",
-                "metrics": {**local.metrics, "api_calls": 0},
-            }
+            yield {"type": "done", "response": response.model_dump(mode="json")}
             return
         analyze_payload = AnalyzePayload(
             request_id=payload.request_id,
@@ -647,7 +712,11 @@ class Orchestrator:
         provider_name: str | None = None
         stream_metrics: dict[str, float] = {}
         prefer_cloud = decision.execution_mode.startswith("cloud")
-        local_only = "local_only" in mir.privacy_flags or bool(mir.context.get("local_only", False))
+        local_only = (
+            platform_local_only.get()
+            or bool(mir.privacy_flags)
+            or bool(mir.context.get("local_only", False))
+        )
         ranked_candidates = [
             provider.name
             for provider in self.providers.ranked(
@@ -698,7 +767,7 @@ class Orchestrator:
                         reason_code=expert_route.reason_code,
                         ranked_provider_candidates=ranked_candidates,
                         provider_policy_reason=provider_policy_reason,
-                        **self._stage2_route_fields(expert_route),
+                        **self._stage2_route_fields(expert_route, decision),
                     ),
                     trace=[
                         TraceEvent(
@@ -709,7 +778,7 @@ class Orchestrator:
                         ),
                         TraceEvent(
                             stage="provider", status="complete", message=f"{provider_name} streamed"
-                        )
+                        ),
                     ],
                     metrics=Metrics(
                         latency_ms=round(stream_metrics.get("stream_duration_ms", 0)),
@@ -724,6 +793,7 @@ class Orchestrator:
                         **self._router_metric_fields(expert_route),
                     ),
                 )
+                response.region_summaries = _regions(mir)
                 self.conversations.append_exchange(
                     payload.conversation_id,
                     payload.query,
@@ -740,3 +810,21 @@ class Orchestrator:
                 }
         except Exception as exc:
             yield {"type": "error", "message": str(exc), "partial_text": complete}
+
+
+def _regions(mir: MIR) -> list[dict[str, object]]:
+    """Expose observed regions, never infer independent routes or execution."""
+    if mir.context.get("text_only") or mir.context.get("combined_attachments"):
+        return []
+    return [
+        {
+            "id": str(region.get("id", f"region-{i + 1}")),
+            "bbox": region["bbox"],
+            "modality": region.get("type", mir.primary_modality),
+            "confidence": region.get("confidence"),
+            "image_width": mir.image.width,
+            "image_height": mir.image.height,
+        }
+        for i, region in enumerate(mir.objects)
+        if isinstance(region.get("bbox"), dict)
+    ]

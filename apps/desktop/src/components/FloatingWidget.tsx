@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Clock3, EyeOff, Keyboard, Pause, Play, ScanLine, Settings, X } from "lucide-react";
+import { Clock3, EyeOff, Keyboard, MessageSquare, Pause, Play, ScanLine, Settings, X } from "lucide-react";
 import { desktopBridge } from "../services/desktopBridge";
 
 export function FloatingWidget() {
@@ -45,6 +45,7 @@ export function FloatingWidget() {
     return (
       <main className="widget-menu" role="menu" aria-label="Assistant menu">
         <div className="menu-heading">Visual Search</div>
+        <button role="menuitem" onClick={() => menuAction(() => desktopBridge.openTextChat())}><MessageSquare />New Chat</button>
         <button role="menuitem" onClick={() => menuAction(startCapture)}><ScanLine />New Capture</button>
         <button role="menuitem" onClick={() => menuAction(() => desktopBridge.openUtility("history"))}><Clock3 />History <small>Coming soon</small></button>
         <button role="menuitem" onClick={() => {

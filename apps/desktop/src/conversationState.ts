@@ -1,10 +1,14 @@
-import type { AnalyzeResponse, CaptureResult, ConversationDetail, LiveProgressEvent } from "./types/api";
+import type { AnalyzeResponse, CaptureResult, ConversationDetail, ExpertSelection, FileMetadata, LiveProgressEvent } from "./types/api";
 
 export interface Attachment {
   id: string;
-  type: "image";
+  type: "image" | "file";
   previewUrl: string;
   captureId?: string;
+  file?: File;
+  metadata?: FileMetadata;
+  filename?: string;
+  size?: number;
 }
 
 export interface ChatMessage {
@@ -23,6 +27,7 @@ export interface Conversation {
   id: string;
   messages: ChatMessage[];
   activeCaptureId?: string;
+  expertSelection: ExpertSelection;
   createdAt: number;
   updatedAt: number;
 }
@@ -30,13 +35,15 @@ export interface Conversation {
 export interface ConversationState {
   conversation: Conversation;
   draftAttachment: Attachment | null;
+  draftFiles: Attachment[];
   capture: CaptureResult | null;
 }
 
 export function emptyConversation(id: string, now = Date.now()): ConversationState {
   return {
-    conversation: { id, messages: [], createdAt: now, updatedAt: now },
+    conversation: { id, messages: [], expertSelection: { mode: "auto", expert_id: null }, createdAt: now, updatedAt: now },
     draftAttachment: null,
+    draftFiles: [],
     capture: null,
   };
 }
@@ -49,6 +56,7 @@ export function conversationFromCapture(
   return {
     conversation: {
       id,
+      expertSelection: { mode: "auto", expert_id: null },
       messages: [],
       activeCaptureId: capture.capture_id,
       createdAt: capture.captured_at_ms,
@@ -61,14 +69,12 @@ export function conversationFromCapture(
       captureId: capture.capture_id,
     },
     capture,
+    draftFiles: [],
   };
 }
 
 export function canSend(state: ConversationState, text: string, loading: boolean): boolean {
-  const hasConversationContext = state.capture !== null || state.conversation.messages.length > 0;
-  return !loading
-    && hasConversationContext
-    && (text.trim().length > 0 || state.draftAttachment !== null);
+  return !loading && (text.trim().length > 0 || state.draftAttachment !== null || state.draftFiles.length > 0);
 }
 
 export function removeDraftAttachment(state: ConversationState): ConversationState {
@@ -86,7 +92,7 @@ export function appendPendingTurn(
     id: userId,
     role: "user",
     content: text.trim(),
-    attachments: state.draftAttachment ? [state.draftAttachment] : undefined,
+    attachments: [...(state.draftAttachment ? [state.draftAttachment] : []), ...state.draftFiles],
     timestamp: now,
     status: "complete",
   };
@@ -105,6 +111,7 @@ export function appendPendingTurn(
       updatedAt: now + 1,
     },
     draftAttachment: null,
+    draftFiles: [],
   };
 }
 
@@ -113,6 +120,7 @@ export function resolveAssistant(
   assistantId: string,
   response: AnalyzeResponse,
 ): ConversationState {
+  if (!state.conversation.messages.some((message) => message.id === assistantId)) return state;
   const content = response.answer
     ?? (response.suggested_actions.length
       ? `Suggested actions: ${response.suggested_actions.join(", ")}`
@@ -249,7 +257,7 @@ export function retryAssistant(state: ConversationState, assistantId: string): C
   };
 }
 
-export function restoreConversation(detail: ConversationDetail): ConversationState {
+export function restoreConversation(detail: ConversationDetail, files: Record<string, FileMetadata> = {}): ConversationState {
   const attachment: Attachment | undefined = detail.image_data_url
     ? {
         id: `stored-${detail.capture_id}`,
@@ -262,14 +270,22 @@ export function restoreConversation(detail: ConversationDetail): ConversationSta
   return {
     conversation: {
       id: detail.id,
+      expertSelection: detail.expert_selection ?? { mode: "auto", expert_id: null },
       activeCaptureId: detail.capture_id,
       createdAt: detail.created_at,
       updatedAt: detail.updated_at,
       messages: detail.messages.map((message) => {
-        const attachments = message.has_image && attachment && !imageAttached
-          ? [attachment]
-          : undefined;
-        if (attachments) imageAttached = true;
+        const attachments: Attachment[] = [];
+        if (message.has_image && attachment && !imageAttached) {
+          attachments.push(attachment);
+          imageAttached = true;
+        }
+        for (const id of message.attachment_ids ?? []) {
+          const metadata = files[id];
+          attachments.push({ id, type: metadata?.mime.startsWith("image/") ? "image" : "file",
+            previewUrl: metadata?.preview_url ?? "", metadata,
+            filename: metadata?.name ?? "Deleted or unavailable attachment", size: metadata?.size });
+        }
         return {
           id: message.id,
           role: message.role,
@@ -282,6 +298,12 @@ export function restoreConversation(detail: ConversationDetail): ConversationSta
       }),
     },
     draftAttachment: null,
+    draftFiles: [],
     capture: null,
   };
+}
+
+export function setExpertSelection(state: ConversationState, expertId: string): ConversationState {
+  return { ...state, conversation: { ...state.conversation,
+    expertSelection: expertId ? { mode: "manual", expert_id: expertId } : { mode: "auto", expert_id: null } } };
 }

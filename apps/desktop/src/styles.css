@@ -210,3 +210,38 @@ button { color: inherit; }
 .shortcut-form small { display: block; margin-top: 7px; font-size: 10px; }.success-text { color: #70d896; }.error-text { color: #ff9b9b; }
 
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; } }
+
+/* Stage 3 platform controls use the existing compact desktop palette. */
+.platform-toolbar, .composer-tools, .panel-heading, .platform-entry { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.platform-toolbar { padding:6px 12px; border-bottom:1px solid rgba(128,128,128,.25); justify-content:space-between; }
+.platform-toolbar label, .composer-tools small { font-size:11px; }
+.platform-toolbar select, .composer-tools select, .region-overlay select, .account-screen input, .platform-panel input:not([type=checkbox]) { color:inherit; background:var(--surface, #20242c); border:1px solid rgba(128,128,128,.5); border-radius:6px; padding:6px; max-width:100%; }
+.account-screen { display:flex; flex-direction:column; padding:28px; gap:12px; height:100vh; overflow:auto; }
+.account-screen form, .account-screen label { display:flex; flex-direction:column; gap:8px; }
+.account-screen label.check-label, .check-label { display:flex; align-items:center; flex-direction:row; gap:6px; }
+.platform-panel { padding:12px; max-height:62vh; overflow:auto; border-bottom:1px solid rgba(128,128,128,.3); display:flex; flex-direction:column; gap:8px; }
+.platform-panel form { display:flex; gap:6px; }
+.platform-panel form input { min-width:0; flex:1; }
+.platform-panel h3 { margin:6px 0 0; font-size:14px; }
+.platform-panel p { font-size:12px; margin:4px 0; }
+.platform-entry span { flex:1; min-width:0; overflow-wrap:anywhere; font-size:12px; }
+.platform-entry small, .file-chip small, .trace-content section small { display:block; }
+.platform-error { color:#ff8e8e; padding:5px 12px; font-size:12px; }
+.composer-tools { grid-column:1/-1; }
+.composer-attachment { grid-column:1/-1; min-width:0; }
+.composer-attachment strong, .file-chip { overflow-wrap:anywhere; }
+.file-chip { padding:8px; border:1px solid rgba(128,128,128,.3); border-radius:8px; font-size:12px; margin-bottom:6px; }
+.region-image { position:relative; width:100%; margin:8px 0; }
+.region-image img { width:100%; height:auto; display:block; }
+.region-box { position:absolute; padding:0; border:2px dashed #f5a623; background:transparent; color:#111; }
+.region-box.selected { border-style:solid; border-color:#37b7ff; }
+.region-box.highlighted { box-shadow:0 0 0 3px #fff; }
+.region-box span { position:absolute; left:0; top:0; font-size:10px; background:#f5a623; white-space:nowrap; }
+.chat-shell { display:flex; flex-direction:column; }
+.chat-header { min-height:55px; flex:0 0 auto; padding:7px 9px; gap:6px; flex-wrap:wrap; }
+.chat-body { flex:1 1 0; }
+.composer { flex:0 0 auto; max-height:48%; overflow:auto; }
+.composer-tools { margin-bottom:8px; }
+.composer-attachment:not(:has(> img)) { grid-template-columns: 1fr 26px; }
+.account-screen { background:var(--bg); }
+.platform-panel { flex:0 1 auto; background:var(--panel); }

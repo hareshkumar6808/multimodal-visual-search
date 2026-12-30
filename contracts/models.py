@@ -37,11 +37,24 @@ class CaptureContext(BaseModel):
     bounds: Bounds | None = None
 
 
+class ExpertSelection(BaseModel):
+    mode: Literal["auto", "manual"] = "auto"
+    expert_id: str | None = None
+
+    @model_validator(mode="after")
+    def validate_selection(self) -> ExpertSelection:
+        if (self.mode == "manual") != bool(self.expert_id):
+            raise ValueError("Manual mode requires an expert ID; auto mode does not")
+        return self
+
+
 class AnalyzePayload(BaseModel):
     request_id: str = Field(min_length=1, max_length=128)
     conversation_id: str | None = Field(default=None, min_length=1, max_length=128)
     query: str | None = None
     context: CaptureContext = Field(default_factory=CaptureContext)
+    expert_selection: ExpertSelection = Field(default_factory=ExpertSelection)
+    attachment_ids: list[str] = Field(default_factory=list, max_length=6)
     route_decision: RouteDecisionPayload | None = None
     tool_input: dict[str, Any] | None = None
 
@@ -51,6 +64,8 @@ class ChatPayload(BaseModel):
     conversation_id: str = Field(min_length=1, max_length=128)
     query: str = Field(min_length=1, max_length=20_000)
     context: CaptureContext = Field(default_factory=CaptureContext)
+    expert_selection: ExpertSelection = Field(default_factory=ExpertSelection)
+    attachment_ids: list[str] = Field(default_factory=list, max_length=6)
     route_decision: RouteDecisionPayload | None = None
     tool_input: dict[str, Any] | None = None
 
@@ -234,6 +249,8 @@ class AnalyzeResponse(BaseModel):
     route: RouteInfo
     trace: list[TraceEvent]
     metrics: Metrics
+    region_summaries: list[dict[str, Any]] = Field(default_factory=list)
+    sources: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ConversationMessage(BaseModel):
@@ -242,6 +259,7 @@ class ConversationMessage(BaseModel):
     content: str
     timestamp: int
     has_image: bool = False
+    attachment_ids: list[str] = Field(default_factory=list)
     response: AnalyzeResponse | None = None
 
 
@@ -257,6 +275,7 @@ class ConversationSummary(BaseModel):
 class ConversationDetail(ConversationSummary):
     messages: list[ConversationMessage]
     image_data_url: str | None = None
+    expert_selection: ExpertSelection = Field(default_factory=ExpertSelection)
 
 
 class ProviderStatus(BaseModel):

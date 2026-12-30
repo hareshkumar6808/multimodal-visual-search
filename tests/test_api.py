@@ -30,7 +30,7 @@ def test_api_contract_health_providers_and_analyze() -> None:
         RuleRouter(),
         ProviderRegistry([MockProvider(name="local", response="Hello explained")]),
     )
-    client = TestClient(create_app(service))
+    client = TestClient(create_app(service, require_auth=False))
 
     health = client.get("/api/health")
     assert health.status_code == 200
@@ -78,7 +78,7 @@ def test_direct_ocr_and_streaming_endpoint_use_no_provider() -> None:
     )
     provider = MockProvider(name="local", response="must not be called")
     service = Orchestrator(MockPerceptionAdapter(mir), RuleRouter(), ProviderRegistry([provider]))
-    client = TestClient(create_app(service))
+    client = TestClient(create_app(service, require_auth=False))
     payload = {
         "request_id": "direct-ocr",
         "query": "Extract text",
@@ -125,7 +125,7 @@ def test_streamed_stage2_response_preserves_leaf_and_prefers_cloud() -> None:
             ]
         ),
     )
-    response = TestClient(create_app(service)).post(
+    response = TestClient(create_app(service, require_auth=False)).post(
         "/api/analyze/stream",
         files={"image": ("capture.png", PNG, "image/png")},
         data={
@@ -153,7 +153,7 @@ def test_api_rejects_non_image_upload() -> None:
         RuleRouter(),
         ProviderRegistry([MockProvider(name="local")]),
     )
-    response = TestClient(create_app(service)).post(
+    response = TestClient(create_app(service, require_auth=False)).post(
         "/api/analyze",
         files={"image": ("capture.txt", b"text", "text/plain")},
         data={"payload_json": '{"request_id":"api-2","query":"Explain","context":{}}'},
@@ -167,7 +167,7 @@ def test_api_rejects_spoofed_or_corrupt_image_content() -> None:
         RuleRouter(),
         ProviderRegistry([MockProvider(name="local")]),
     )
-    client = TestClient(create_app(service))
+    client = TestClient(create_app(service, require_auth=False))
     payload = '{"request_id":"bad-image","query":"Explain","context":{}}'
     response = client.post(
         "/api/analyze",
@@ -184,7 +184,7 @@ def test_analyze_input_contract_errors_and_nullable_query() -> None:
         RuleRouter(),
         ProviderRegistry([MockProvider(name="local")]),
     )
-    client = TestClient(create_app(service))
+    client = TestClient(create_app(service, require_auth=False))
 
     missing_image = client.post("/api/analyze", data={"payload_json": "{}"})
     malformed_json = client.post(
@@ -213,7 +213,7 @@ def test_analyze_input_contract_errors_and_nullable_query() -> None:
 
 def test_no_provider_is_a_controlled_failure() -> None:
     service = Orchestrator(MockPerceptionAdapter(), RuleRouter(), ProviderRegistry([]))
-    with TestClient(create_app(service), raise_server_exceptions=False) as client:
+    with TestClient(create_app(service, require_auth=False), raise_server_exceptions=False) as client:
         response = client.post(
             "/api/analyze",
             files={"image": ("capture.png", PNG, "image/png")},
@@ -227,7 +227,7 @@ def test_missing_real_perception_returns_controlled_503() -> None:
     service = Orchestrator(
         RealPerceptionAdapter("module_that_does_not_exist"), RuleRouter(), ProviderRegistry([])
     )
-    response = TestClient(create_app(service)).post(
+    response = TestClient(create_app(service, require_auth=False)).post(
         "/api/analyze",
         files={"image": ("capture.png", PNG, "image/png")},
         data={"payload_json": json.dumps({"request_id": "no-perception", "query": None})},
@@ -243,7 +243,7 @@ def test_upload_size_limit_is_enforced(monkeypatch) -> None:
 
     monkeypatch.setattr(main_module, "MAX_IMAGE_BYTES", 8)
     service = Orchestrator(MockPerceptionAdapter(), RuleRouter(), ProviderRegistry([]))
-    response = TestClient(create_app(service)).post(
+    response = TestClient(create_app(service, require_auth=False)).post(
         "/api/analyze",
         files={"image": ("capture.png", PNG, "image/png")},
         data={"payload_json": json.dumps({"request_id": "large", "query": None})},
@@ -264,7 +264,7 @@ def test_complete_code_flow_preserves_original_image_with_extracted_text() -> No
     )
     provider = MockProvider(name="local", response="IndexError: index 4 is out of range.")
     service = Orchestrator(MockPerceptionAdapter(mir), RuleRouter(), ProviderRegistry([provider]))
-    response = TestClient(create_app(service)).post(
+    response = TestClient(create_app(service, require_auth=False)).post(
         "/api/analyze",
         files={"image": ("code.png", PNG, "image/png")},
         data={
@@ -294,7 +294,7 @@ def test_follow_up_api_reuses_conversation_and_exposes_history() -> None:
     )
     provider = MockProvider(name="local", response="Paris is the capital of France.")
     service = Orchestrator(MockPerceptionAdapter(mir), RuleRouter(), ProviderRegistry([provider]))
-    client = TestClient(create_app(service))
+    client = TestClient(create_app(service, require_auth=False))
     first = client.post(
         "/api/analyze",
         files={"image": ("text.png", PNG, "image/png")},

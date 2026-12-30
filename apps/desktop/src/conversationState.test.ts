@@ -89,7 +89,7 @@ describe("conversation state", () => {
     const attached = conversationFromCapture("conversation-a", capture, "attachment-a");
     expect(canSend(attached, "", false)).toBe(true);
     expect(canSend(removeDraftAttachment(attached), "", false)).toBe(false);
-    expect(canSend(emptyConversation("conversation-b"), "text without a capture", false)).toBe(false);
+    expect(canSend(emptyConversation("conversation-b"), "text without a capture", false)).toBe(true);
   });
 
   it("keeps the user message and appends the resolved assistant response", () => {

@@ -12,6 +12,7 @@ export interface CaptureContext {
   window_title: string | null;
   selection_mode: SelectionMode;
   bounds: CaptureBounds;
+  monitor_id?: number | null;
 }
 
 export interface AnalyzePayload {
@@ -19,6 +20,8 @@ export interface AnalyzePayload {
   conversation_id?: string | null;
   query: string | null;
   context: CaptureContext;
+  expert_selection?: ExpertSelection;
+  attachment_ids?: string[];
 }
 
 export interface ChatPayload {
@@ -26,6 +29,8 @@ export interface ChatPayload {
   conversation_id: string;
   query: string;
   context: CaptureContext;
+  expert_selection?: ExpertSelection;
+  attachment_ids?: string[];
 }
 
 export interface MirSummary {
@@ -89,6 +94,8 @@ export interface AnalyzeResponse {
   route: RouteDetails;
   trace: TraceEvent[];
   metrics: AnalyzeMetrics;
+  region_summaries?: RegionSummary[];
+  sources?: SourceReference[];
 }
 
 export interface CaptureFrame {
@@ -110,6 +117,7 @@ export interface StoredConversationMessage {
   content: string;
   timestamp: number;
   has_image: boolean;
+  attachment_ids?: string[];
   response: AnalyzeResponse | null;
 }
 
@@ -125,6 +133,7 @@ export interface ConversationSummary {
 export interface ConversationDetail extends ConversationSummary {
   messages: StoredConversationMessage[];
   image_data_url: string | null;
+  expert_selection?: ExpertSelection;
 }
 
 export interface BackendHealth {
@@ -143,3 +152,16 @@ export interface StreamEvent {
   response?: AnalyzeResponse;
   metrics?: Record<string, number>;
 }
+
+export interface ExpertSelection { mode: "auto" | "manual"; expert_id: string | null }
+export interface ExpertCatalogue { experts: { id: string; label: string }[]; manual_experts_available: boolean }
+export interface FileMetadata { id: string; name: string; mime: string; size: number; status: string; preview_url?: string }
+export interface PrivacySettings { cloud_allowed: boolean; attachments_allowed: boolean; memory_enabled: boolean }
+export interface SourceReference { file_id: string; name: string; ordinal: number }
+export interface RegionSummary {
+  id: string; bbox?: { x?: number; y?: number; width?: number; height?: number; x1?: number; y1?: number; x2?: number; y2?: number };
+  modality?: string; confidence?: number; vds_score?: number; representation?: string; expert?: string;
+  routing_decision?: string; provider?: string; execution_status?: string; latency_ms?: number;
+  failure?: string; selected?: boolean; image_width?: number; image_height?: number;
+}
+export interface DisplayInfo { id: number; bounds: CaptureBounds; primary: boolean; scale_factor: number }

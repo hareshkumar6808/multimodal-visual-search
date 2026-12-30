@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import sqlite3
 import threading
 import time
@@ -13,6 +14,15 @@ from contracts.models import (
     ConversationDetail,
     ConversationMessage,
     ConversationSummary,
+    TraceEvent,
+)
+from services.orchestrator.platform_context import (
+    attachment_ids,
+    capture_override,
+    evidence,
+    memories,
+    owner,
+    used_context,
 )
 
 
@@ -28,7 +38,7 @@ class ConversationStore:
             Path(database_path).parent.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(database_path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         with self._connection:
             self._connection.executescript(
                 """
@@ -55,6 +65,44 @@ class ConversationStore:
                     ON messages(conversation_id, created_at);
                 """
             )
+            columns = {
+                row[1] for row in self._connection.execute("PRAGMA table_info(conversations)")
+            }
+            if "owner_id" not in columns:
+                self._connection.execute(
+                    "ALTER TABLE conversations ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'legacy'"
+                )
+            if "expert_selection" not in columns:
+                self._connection.execute(
+                    """ALTER TABLE conversations ADD COLUMN expert_selection TEXT
+                    NOT NULL DEFAULT '{"mode":"auto","expert_id":null}'"""
+                )
+            columns = {row[1] for row in self._connection.execute("PRAGMA table_info(messages)")}
+            if "attachment_ids" not in columns:
+                self._connection.execute(
+                    "ALTER TABLE messages ADD COLUMN attachment_ids TEXT NOT NULL DEFAULT '[]'"
+                )
+            self._connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_conversation_owner "
+                "ON conversations(owner_id, updated_at)"
+            )
+
+    def exists(self, conversation_id: str) -> bool:
+        with self._lock:
+            return (
+                self._connection.execute(
+                    "SELECT 1 FROM conversations WHERE id=? AND owner_id=?",
+                    (conversation_id, owner.get()),
+                ).fetchone()
+                is not None
+            )
+
+    def set_expert(self, conversation_id: str, selection: dict[str, object]) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE conversations SET expert_selection=? WHERE id=? AND owner_id=?",
+                (json.dumps(selection), conversation_id, owner.get()),
+            )
 
     @staticmethod
     def _now() -> int:
@@ -70,11 +118,17 @@ class ConversationStore:
     ) -> None:
         now = self._now()
         with self._lock, self._connection:
+            existing = self._connection.execute(
+                "SELECT owner_id FROM conversations WHERE id=?", (conversation_id,)
+            ).fetchone()
+            if existing and existing["owner_id"] != owner.get():
+                raise ConversationNotFoundError("Conversation not found")
             self._connection.execute(
                 """
                 INSERT INTO conversations
-                    (id, capture_id, mir_json, image_bytes, mime_type, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (id, capture_id, mir_json, image_bytes, mime_type,
+                     created_at, updated_at, owner_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     capture_id=excluded.capture_id,
                     mir_json=excluded.mir_json,
@@ -90,17 +144,22 @@ class ConversationStore:
                     mime_type,
                     now,
                     now,
+                    owner.get(),
                 ),
             )
 
     def capture_context(self, conversation_id: str) -> tuple[MIR, bytes, str, str]:
         with self._lock:
             row = self._connection.execute(
-                "SELECT capture_id, mir_json, image_bytes, mime_type FROM conversations WHERE id=?",
-                (conversation_id,),
+                "SELECT capture_id, mir_json, image_bytes, mime_type FROM conversations "
+                "WHERE id=? AND owner_id=?",
+                (conversation_id, owner.get()),
             ).fetchone()
         if row is None:
             raise ConversationNotFoundError(f"Conversation {conversation_id} was not found")
+        override = capture_override.get()
+        if override is not None and override[0] == conversation_id:
+            return override[1]
         return (
             MIR.model_validate_json(row["mir_json"]),
             bytes(row["image_bytes"]),
@@ -113,12 +172,24 @@ class ConversationStore:
             rows = self._connection.execute(
                 """
                 SELECT role, content FROM messages
-                WHERE conversation_id=? AND role IN ('user', 'assistant')
+                WHERE conversation_id IN (SELECT id FROM conversations WHERE id=? AND owner_id=?)
+                  AND role IN ('user', 'assistant')
                 ORDER BY created_at DESC LIMIT ?
                 """,
-                (conversation_id, limit),
+                (conversation_id, owner.get(), limit),
             ).fetchall()
         return [(str(row["role"]), str(row["content"])) for row in reversed(rows)]
+
+    def previous_attachment_ids(self, conversation_id: str) -> list[str]:
+        if not self.exists(conversation_id):
+            return []
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT attachment_ids FROM messages WHERE conversation_id=? "
+                "ORDER BY created_at DESC",
+                (conversation_id,),
+            ).fetchall()
+        return list(dict.fromkeys(item for row in rows for item in json.loads(row[0])))
 
     def append_exchange(
         self,
@@ -132,12 +203,41 @@ class ConversationStore:
     ) -> None:
         user_id = str(uuid4())
         now = self._now()
+        if used_context.get() and evidence.get():
+            response.sources = [
+                {k: r[k] for k in ("file_id", "name", "ordinal")} for r in evidence.get()
+            ]
+            response.trace.append(
+                TraceEvent(
+                    stage="document_retrieval",
+                    status="complete",
+                    message=f"{len(response.sources)} document chunks supplied as evidence",
+                )
+            )
+        if used_context.get() and memories.get():
+            response.trace.append(
+                TraceEvent(
+                    stage="memory_retrieval",
+                    status="complete",
+                    message=f"{len(memories.get())} user-approved memories supplied",
+                )
+            )
         with self._lock, self._connection:
+            if not self.exists(conversation_id):
+                raise ConversationNotFoundError("Conversation not found")
             self._connection.execute(
                 """INSERT INTO messages
-                    (id, conversation_id, role, content, has_image, response_json, created_at)
-                    VALUES (?, ?, 'user', ?, ?, NULL, ?)""",
-                (user_id, conversation_id, user_content, int(user_has_image), now),
+                    (id, conversation_id, role, content, has_image, response_json,
+                     created_at, attachment_ids)
+                    VALUES (?, ?, 'user', ?, ?, NULL, ?, ?)""",
+                (
+                    user_id,
+                    conversation_id,
+                    user_content,
+                    int(user_has_image),
+                    now,
+                    json.dumps(attachment_ids.get()),
+                ),
             )
             self._connection.execute(
                 """INSERT INTO messages
@@ -163,8 +263,9 @@ class ConversationStore:
                     COALESCE((SELECT NULLIF(content, '') FROM messages
                               WHERE conversation_id=c.id AND role='user'
                               ORDER BY created_at LIMIT 1), '') AS first_user
-                FROM conversations c ORDER BY c.updated_at DESC
-                """
+                FROM conversations c WHERE c.owner_id=? ORDER BY c.updated_at DESC
+                """,
+                (owner.get(),),
             ).fetchall()
         summaries: list[ConversationSummary] = []
         for row in rows:
@@ -186,14 +287,15 @@ class ConversationStore:
     def get_conversation(self, conversation_id: str) -> ConversationDetail:
         with self._lock:
             conversation = self._connection.execute(
-                "SELECT * FROM conversations WHERE id=?", (conversation_id,)
+                "SELECT * FROM conversations WHERE id=? AND owner_id=?",
+                (conversation_id, owner.get()),
             ).fetchone()
+            if conversation is None:
+                raise ConversationNotFoundError("Conversation not found")
             rows = self._connection.execute(
                 "SELECT * FROM messages WHERE conversation_id=? ORDER BY created_at",
                 (conversation_id,),
             ).fetchall()
-        if conversation is None:
-            raise ConversationNotFoundError(f"Conversation {conversation_id} was not found")
         mir = MIR.model_validate_json(conversation["mir_json"])
         messages = [
             ConversationMessage(
@@ -202,6 +304,7 @@ class ConversationStore:
                 content=row["content"],
                 timestamp=row["created_at"],
                 has_image=bool(row["has_image"]),
+                attachment_ids=json.loads(row["attachment_ids"]),
                 response=(
                     AnalyzeResponse.model_validate_json(row["response_json"])
                     if row["response_json"]
@@ -223,7 +326,10 @@ class ConversationStore:
             created_at=conversation["created_at"],
             updated_at=conversation["updated_at"],
             messages=messages,
-            image_data_url=f"data:{conversation['mime_type']};base64,{encoded}",
+            image_data_url=f"data:{conversation['mime_type']};base64,{encoded}"
+            if encoded
+            else None,
+            expert_selection=json.loads(conversation["expert_selection"]),
         )
 
     def close(self) -> None:

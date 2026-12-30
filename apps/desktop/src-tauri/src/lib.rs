@@ -27,6 +27,7 @@ struct DesktopState {
     active_capture: Mutex<Option<String>>,
     paused: AtomicBool,
     shortcut: Mutex<String>,
+    session_token: Mutex<Option<String>>,
 }
 
 impl Default for DesktopState {
@@ -36,6 +37,7 @@ impl Default for DesktopState {
             active_capture: Mutex::new(None),
             paused: AtomicBool::new(false),
             shortcut: Mutex::new(DEFAULT_CAPTURE_SHORTCUT.to_string()),
+            session_token: Mutex::new(None),
         }
     }
 }
@@ -44,6 +46,7 @@ impl Default for DesktopState {
 struct StoredCapture {
     png: Vec<u8>,
     screen: CaptureBounds,
+    monitor_id: u32,
     active_app: Option<String>,
     window_title: Option<String>,
     source_window: Option<isize>,
@@ -65,6 +68,8 @@ struct CaptureContext {
     window_title: Option<String>,
     selection_mode: String,
     bounds: CaptureBounds,
+    #[serde(default)]
+    monitor_id: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -73,6 +78,10 @@ struct AnalyzePayload {
     conversation_id: Option<String>,
     query: Option<String>,
     context: CaptureContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expert_selection: Option<serde_json::Value>,
+    #[serde(default)]
+    attachment_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -81,6 +90,10 @@ struct ChatPayload {
     conversation_id: String,
     query: String,
     context: CaptureContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expert_selection: Option<serde_json::Value>,
+    #[serde(default)]
+    attachment_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -150,6 +163,10 @@ struct AnalyzeResponse {
     route: RouteDetails,
     trace: Vec<TraceEvent>,
     metrics: AnalyzeMetrics,
+    #[serde(default)]
+    region_summaries: Vec<serde_json::Value>,
+    #[serde(default)]
+    sources: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -219,26 +236,40 @@ fn encode_png(image: DynamicImage) -> Result<Vec<u8>, String> {
     Ok(output.into_inner())
 }
 
-fn capture_primary_screen() -> Result<(Vec<u8>, CaptureBounds), String> {
-    let screen = Screen::all()
-        .map_err(|error| format!("Could not enumerate displays: {error}"))?
-        .into_iter()
-        .find(|screen| screen.display_info.is_primary)
-        .ok_or_else(|| "No primary display was found.".to_string())?;
+#[derive(Clone, Debug, Serialize)]
+struct DisplayInfo {
+    id: u32,
+    bounds: CaptureBounds,
+    primary: bool,
+    scale_factor: f32,
+}
+
+#[tauri::command]
+fn list_displays() -> Result<Vec<DisplayInfo>, String> {
+    Ok(Screen::all().map_err(|error| error.to_string())?.into_iter().map(|screen| {
+        let info = screen.display_info;
+        DisplayInfo { id: info.id, bounds: CaptureBounds { x: info.x, y: info.y,
+            width: info.width, height: info.height }, primary: info.is_primary,
+            scale_factor: info.scale_factor }
+    }).collect())
+}
+
+fn choose_display(displays: &[DisplayInfo], selected: Option<u32>) -> Result<u32, String> {
+    displays.iter().find(|display| match selected {
+        Some(id) => display.id == id,
+        None => display.primary,
+    }).map(|display| display.id).ok_or_else(|| "Selected display unavailable".to_string())
+}
+
+fn capture_screen(selected: Option<u32>) -> Result<(Vec<u8>, CaptureBounds, u32), String> {
+    let id = choose_display(&list_displays()?, selected)?;
+    let screen = Screen::all().map_err(|error| error.to_string())?.into_iter()
+        .find(|screen| screen.display_info.id == id)
+        .ok_or_else(|| "Selected display was disconnected".to_string())?;
     let info = screen.display_info;
-    let image = screen
-        .capture()
-        .map_err(|error| format!("Could not capture the display: {error}"))?;
-    let png = encode_png(DynamicImage::ImageRgba8(image))?;
-    Ok((
-        png,
-        CaptureBounds {
-            x: info.x,
-            y: info.y,
-            width: info.width,
-            height: info.height,
-        },
-    ))
+    let image = screen.capture().map_err(|error| format!("Could not capture display: {error}"))?;
+    let bounds = CaptureBounds { x: info.x, y: info.y, width: image.width(), height: image.height() };
+    Ok((encode_png(DynamicImage::ImageRgba8(image))?, bounds, id))
 }
 
 #[cfg(windows)]
@@ -305,13 +336,13 @@ fn open_capture_window(
     capture_id: &str,
     screen: &CaptureBounds,
 ) -> Result<(), String> {
-    let _ = (capture_id, screen);
+    let _ = capture_id;
     let overlay = app
         .get_webview_window("capture")
         .ok_or_else(|| "The capture window is unavailable.".to_string())?;
-    overlay
-        .set_fullscreen(true)
-        .map_err(|error| error.to_string())?;
+    overlay.set_fullscreen(false).map_err(|error| error.to_string())?;
+    overlay.set_position(PhysicalPosition::new(screen.x, screen.y)).map_err(|error| error.to_string())?;
+    overlay.set_size(PhysicalSize::new(screen.width, screen.height)).map_err(|error| error.to_string())?;
     overlay.show().map_err(|error| error.to_string())?;
     overlay.set_focus().map_err(|error| error.to_string())?;
     Ok(())
@@ -446,7 +477,7 @@ fn open_chat_window(
     Ok(())
 }
 
-fn start_capture(app: &AppHandle) -> Result<CaptureFrame, String> {
+fn start_capture(app: &AppHandle, monitor_id: Option<u32>) -> Result<CaptureFrame, String> {
     if app.state::<DesktopState>().paused.load(Ordering::Relaxed) {
         return Err("Assistant is paused.".to_string());
     }
@@ -456,7 +487,7 @@ fn start_capture(app: &AppHandle) -> Result<CaptureFrame, String> {
     }
     std::thread::sleep(Duration::from_millis(120));
     let (active_app, window_title, source_window) = active_window_context();
-    let (png, screen) = capture_primary_screen()?;
+    let (png, screen, monitor_id) = capture_screen(monitor_id)?;
     let capture_id = Uuid::new_v4().to_string();
     let frame = CaptureFrame {
         capture_id: capture_id.clone(),
@@ -468,6 +499,7 @@ fn start_capture(app: &AppHandle) -> Result<CaptureFrame, String> {
         StoredCapture {
             png,
             screen: screen.clone(),
+            monitor_id,
             active_app,
             window_title,
             source_window,
@@ -481,8 +513,8 @@ fn start_capture(app: &AppHandle) -> Result<CaptureFrame, String> {
 }
 
 #[tauri::command]
-fn begin_rectangle_capture(app: AppHandle) -> Result<CaptureFrame, String> {
-    start_capture(&app)
+fn begin_rectangle_capture(app: AppHandle, monitor_id: Option<u32>) -> Result<CaptureFrame, String> {
+    start_capture(&app, monitor_id)
 }
 
 fn complete_capture(
@@ -512,7 +544,10 @@ fn complete_capture(
                 window_title: stored.window_title.clone(),
                 selection_mode: mode.to_string(),
                 bounds,
+                monitor_id: Some(stored.monitor_id),
             },
+            expert_selection: None,
+            attachment_ids: vec![],
         },
         captured_at_ms: stored.captured_at_ms,
     };
@@ -536,6 +571,11 @@ fn complete_capture(
     Ok(result)
 }
 
+fn global_bounds(screen: &CaptureBounds, local: &CaptureBounds) -> CaptureBounds {
+    CaptureBounds { x: screen.x.saturating_add(local.x), y: screen.y.saturating_add(local.y),
+        width: local.width, height: local.height }
+}
+
 #[tauri::command]
 fn finalize_rectangle_capture(
     app: AppHandle,
@@ -554,8 +594,8 @@ fn finalize_rectangle_capture(
         || bounds.height == 0
         || bounds.x < 0
         || bounds.y < 0
-        || bounds.x as u32 + bounds.width > stored.screen.width
-        || bounds.y as u32 + bounds.height > stored.screen.height
+        || (bounds.x as u32).saturating_add(bounds.width) > stored.screen.width
+        || (bounds.y as u32).saturating_add(bounds.height) > stored.screen.height
     {
         return Err("The selected rectangle is outside the captured display.".to_string());
     }
@@ -568,8 +608,9 @@ fn finalize_rectangle_capture(
         bounds.height,
     );
     let png = encode_png(cropped)?;
+    let physical = global_bounds(&stored.screen, &bounds);
     drop(captures);
-    complete_capture(&app, &capture_id, png, "rectangle", bounds)
+    complete_capture(&app, &capture_id, png, "rectangle", physical)
 }
 
 #[tauri::command]
@@ -615,7 +656,10 @@ fn get_capture(state: State<DesktopState>, capture_id: String) -> Result<Capture
                 window_title: stored.window_title.clone(),
                 selection_mode: "rectangle".to_string(),
                 bounds: stored.screen.clone(),
+                monitor_id: Some(stored.monitor_id),
             },
+            expert_selection: None,
+            attachment_ids: vec![],
         },
         captured_at_ms: stored.captured_at_ms,
     })
@@ -652,6 +696,89 @@ fn cancel_capture(app: AppHandle, window: Window) -> Result<(), String> {
         widget.show().map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+fn with_session(builder: reqwest::RequestBuilder, state: &DesktopState) -> reqwest::RequestBuilder {
+    let token = state.session_token.lock().ok().and_then(|token| token.clone());
+    match token { Some(value) => builder.bearer_auth(value), None => builder }
+}
+
+#[tauri::command]
+fn open_text_chat(app: AppHandle) -> Result<(), String> {
+    *app.state::<DesktopState>().active_capture.lock().map_err(|_| "Capture state unavailable")? = None;
+    open_chat_window(&app, "text-chat", None)?;
+    app.emit("text-chat-opened", ()).map_err(|error| error.to_string())
+}
+
+fn platform_path_allowed(method: &str, path: &str) -> bool {
+    if matches!((method, path),
+        ("POST", "/api/auth/login" | "/api/auth/register" | "/api/auth/logout" | "/api/platform/memories") |
+        ("GET", "/api/auth/session" | "/api/capabilities" | "/api/platform/settings" |
+            "/api/platform/files" | "/api/platform/memories" | "/api/platform/analytics") |
+        ("PUT", "/api/platform/settings")) { return true; }
+    let parts: Vec<_> = path.split('/').collect();
+    if parts.len() < 5 || parts[0] != "" || parts[1] != "api" || parts[2] != "platform"
+        || Uuid::parse_str(parts[4]).is_err() { return false; }
+    matches!((method, parts[3], parts.len()),
+        ("GET" | "DELETE", "files", 5) | ("DELETE", "memories", 5))
+        || (method == "POST" && parts[3] == "files" && parts.len() == 6 && parts[5] == "reindex")
+}
+
+async fn platform_response(response: reqwest::Response) -> Result<serde_json::Value, CommandError> {
+    let status = response.status();
+    let body = response.text().await.map_err(|e| CommandError::new("network", e.to_string(), None))?;
+    if !status.is_success() {
+        return Err(CommandError::new("request", response_detail(&body), Some(status.as_u16())));
+    }
+    serde_json::from_str(&body).map_err(|e| CommandError::new("invalid_response", e.to_string(), None))
+}
+
+#[tauri::command]
+async fn platform_request(state: State<'_, DesktopState>, method: String, path: String,
+    body: Option<serde_json::Value>) -> Result<serde_json::Value, CommandError> {
+    if !platform_path_allowed(&method, &path) {
+        return Err(CommandError::new("request", "Unsupported platform operation", None));
+    }
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build()
+        .map_err(|e| CommandError::new("network", e.to_string(), None))?;
+    let mut request = with_session(client.request(method.parse::<reqwest::Method>()
+        .map_err(|e| CommandError::new("request", e.to_string(), None))?,
+        format!("{BACKEND_BASE_URL}{path}")), &state);
+    if let Some(value) = body { request = request.json(&value); }
+    let response = request.send().await.map_err(|e| CommandError::new("network", e.to_string(), None))?;
+    let result = platform_response(response).await;
+    if path == "/api/auth/logout" {
+        *state.session_token.lock().map_err(|_| CommandError::new("request", "Session unavailable", None))? = None;
+        if let Ok(mut captures) = state.captures.lock() { captures.clear(); }
+        if let Ok(mut active) = state.active_capture.lock() { *active = None; }
+        return Ok(serde_json::json!({"authenticated": false}));
+    }
+    let mut value = result?;
+    if path == "/api/auth/login" || path == "/api/auth/register" {
+        let token = value.get("token").and_then(|v| v.as_str()).ok_or_else(||
+            CommandError::new("invalid_response", "Backend omitted session", None))?.to_string();
+        *state.session_token.lock().map_err(|_| CommandError::new("request", "Session unavailable", None))? = Some(token);
+        value = serde_json::json!({"authenticated": true});
+    }
+    Ok(value)
+}
+
+#[tauri::command]
+async fn upload_attachment(state: State<'_, DesktopState>, filename: String, mime: String,
+    data_base64: String) -> Result<serde_json::Value, CommandError> {
+    if data_base64.len() > (20 * 1024 * 1024 * 4 / 3 + 4) {
+        return Err(CommandError::new("request", "Attachment exceeds 20 MiB", Some(413)));
+    }
+    let bytes = BASE64.decode(data_base64).map_err(|_| CommandError::new("request", "Invalid attachment data", None))?;
+    let part = reqwest::multipart::Part::bytes(bytes).file_name(filename)
+        .mime_str(if mime.is_empty() { "application/octet-stream" } else { &mime })
+        .map_err(|e| CommandError::new("request", e.to_string(), None))?;
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(90)).build()
+        .map_err(|e| CommandError::new("network", e.to_string(), None))?;
+    let response = with_session(client.post(format!("{BACKEND_BASE_URL}/api/platform/files")), &state)
+        .multipart(reqwest::multipart::Form::new().part("file", part)).send().await
+        .map_err(|e| CommandError::new("network", e.to_string(), None))?;
+    platform_response(response).await
 }
 
 fn response_detail(body: &str) -> String {
@@ -825,8 +952,7 @@ async fn analyze_capture(
         .timeout(Duration::from_secs(180))
         .build()
         .map_err(|error| CommandError::new("network", error.to_string(), None))?;
-    let response = client
-        .post(format!("{BACKEND_BASE_URL}/api/analyze/stream"))
+    let response = with_session(client.post(format!("{BACKEND_BASE_URL}/api/analyze/stream")), &state)
         .multipart(analysis_form(png.clone(), payload_json.clone())?)
         .send()
         .await
@@ -841,8 +967,7 @@ async fn analyze_capture(
     let status = response.status();
     if status.as_u16() == 404 {
         eprintln!("ANALYZE_STREAM_UNAVAILABLE capture_id={capture_id} fallback=/api/analyze");
-        let fallback = client
-            .post(format!("{BACKEND_BASE_URL}/api/analyze"))
+        let fallback = with_session(client.post(format!("{BACKEND_BASE_URL}/api/analyze")), &state)
             .multipart(analysis_form(png, payload_json)?)
             .send()
             .await
@@ -857,17 +982,17 @@ async fn analyze_capture(
     }
     eprintln!("ANALYZE_STREAM_STARTED capture_id={capture_id}");
     let mut response = response;
-    let mut buffer = String::new();
+    let mut buffer: Vec<u8> = Vec::new();
     let mut final_response: Option<AnalyzeResponse> = None;
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|error| CommandError::new("network", error.to_string(), None))?
     {
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(boundary) = buffer.find("\n\n") {
-            let frame = buffer[..boundary].to_string();
-            buffer.drain(..boundary + 2);
+        buffer.extend_from_slice(&chunk);
+        while let Some(boundary) = buffer.windows(2).position(|window| window == b"\n\n") {
+            let bytes: Vec<u8> = buffer.drain(..boundary + 2).collect();
+            let frame = String::from_utf8_lossy(&bytes[..boundary]);
             if let Some(data) = frame.lines().find_map(|line| line.strip_prefix("data: ")) {
                 let event: serde_json::Value = serde_json::from_str(data).map_err(|error| {
                     CommandError::new("invalid_response", error.to_string(), Some(status.as_u16()))
@@ -900,13 +1025,12 @@ async fn analyze_capture(
 }
 
 #[tauri::command]
-async fn continue_conversation(payload: ChatPayload) -> Result<AnalyzeResponse, CommandError> {
+async fn continue_conversation(state: State<'_, DesktopState>, payload: ChatPayload) -> Result<AnalyzeResponse, CommandError> {
     let request_id = payload.request_id.clone();
-    let response = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|error| CommandError::new("network", error.to_string(), None))?
-        .post(format!("{BACKEND_BASE_URL}/api/chat"))
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(180)).build()
+        .map_err(|error| CommandError::new("network", error.to_string(), None))?;
+    let response = with_session(client.post(format!("{BACKEND_BASE_URL}/api/chat")), &state)
         .json(&payload)
         .send()
         .await
@@ -924,6 +1048,7 @@ async fn continue_conversation(payload: ChatPayload) -> Result<AnalyzeResponse, 
 
 #[tauri::command]
 async fn stream_conversation(
+    state: State<'_, DesktopState>,
     payload: ChatPayload,
     on_event: Channel<serde_json::Value>,
 ) -> Result<AnalyzeResponse, CommandError> {
@@ -932,8 +1057,7 @@ async fn stream_conversation(
         .timeout(Duration::from_secs(180))
         .build()
         .map_err(|error| CommandError::new("network", error.to_string(), None))?;
-    let response = client
-        .post(format!("{BACKEND_BASE_URL}/api/chat/stream"))
+    let response = with_session(client.post(format!("{BACKEND_BASE_URL}/api/chat/stream")), &state)
         .json(&payload)
         .send()
         .await
@@ -951,17 +1075,17 @@ async fn stream_conversation(
     }
     eprintln!("CHAT_STREAM_STARTED request_id={request_id}");
     let mut response = response;
-    let mut buffer = String::new();
+    let mut buffer: Vec<u8> = Vec::new();
     let mut final_response: Option<AnalyzeResponse> = None;
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|error| CommandError::new("network", error.to_string(), None))?
     {
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(boundary) = buffer.find("\n\n") {
-            let frame = buffer[..boundary].to_string();
-            buffer.drain(..boundary + 2);
+        buffer.extend_from_slice(&chunk);
+        while let Some(boundary) = buffer.windows(2).position(|window| window == b"\n\n") {
+            let bytes: Vec<u8> = buffer.drain(..boundary + 2).collect();
+            let frame = String::from_utf8_lossy(&bytes[..boundary]);
             if let Some(data) = frame.lines().find_map(|line| line.strip_prefix("data: ")) {
                 let event: serde_json::Value = serde_json::from_str(data).map_err(|error| {
                     CommandError::new("invalid_response", error.to_string(), Some(status.as_u16()))
@@ -1005,12 +1129,11 @@ async fn stream_conversation(
     })
 }
 
-async fn get_backend_json(path: &str) -> Result<serde_json::Value, CommandError> {
-    let response = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|error| CommandError::new("network", error.to_string(), None))?
-        .get(format!("{BACKEND_BASE_URL}{path}"))
+async fn get_backend_json(state: &DesktopState, path: &str) -> Result<serde_json::Value, CommandError> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10)).build()
+        .map_err(|error| CommandError::new("network", error.to_string(), None))?;
+    let response = with_session(client.get(format!("{BACKEND_BASE_URL}{path}")), state)
         .send()
         .await
         .map_err(|error| CommandError::new("network", error.to_string(), None))?;
@@ -1031,18 +1154,18 @@ async fn get_backend_json(path: &str) -> Result<serde_json::Value, CommandError>
 }
 
 #[tauri::command]
-async fn list_conversations() -> Result<serde_json::Value, CommandError> {
-    get_backend_json("/api/conversations").await
+async fn list_conversations(state: State<'_, DesktopState>) -> Result<serde_json::Value, CommandError> {
+    get_backend_json(&state, "/api/conversations").await
 }
 
 #[tauri::command]
-async fn get_conversation(conversation_id: String) -> Result<serde_json::Value, CommandError> {
-    get_backend_json(&format!("/api/conversations/{conversation_id}")).await
+async fn get_conversation(state: State<'_, DesktopState>, conversation_id: String) -> Result<serde_json::Value, CommandError> {
+    get_backend_json(&state, &format!("/api/conversations/{conversation_id}")).await
 }
 
 #[tauri::command]
-async fn get_analysis_progress(request_id: String) -> Result<serde_json::Value, CommandError> {
-    get_backend_json(&format!("/api/progress/{request_id}")).await
+async fn get_analysis_progress(state: State<'_, DesktopState>, request_id: String) -> Result<serde_json::Value, CommandError> {
+    get_backend_json(&state, &format!("/api/progress/{request_id}")).await
 }
 
 #[tauri::command]
@@ -1071,7 +1194,7 @@ fn open_utility_window(app: AppHandle, view: String) -> Result<(), String> {
 #[tauri::command]
 fn set_widget_expanded(window: Window, expanded: bool) -> Result<(), String> {
     let size = if expanded {
-        LogicalSize::new(224.0, 322.0)
+        LogicalSize::new(224.0, 362.0)
     } else {
         LogicalSize::new(64.0, 64.0)
     };
@@ -1106,7 +1229,7 @@ fn register_capture_shortcut(app: &AppHandle, shortcut: &str) -> Result<(), Stri
     app.global_shortcut()
         .on_shortcut(shortcut, |app, _, event| {
             if event.state == ShortcutState::Pressed {
-                let _ = start_capture(app);
+                let _ = start_capture(app, None);
             }
         })
         .map_err(|error| format!("Invalid or unavailable shortcut: {error}"))
@@ -1161,6 +1284,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             begin_rectangle_capture,
+            list_displays,
+            open_text_chat,
+            platform_request,
+            upload_attachment,
             finalize_rectangle_capture,
             finalize_fullscreen_capture,
             get_capture,
@@ -1201,6 +1328,7 @@ mod tests {
                 width: 10,
                 height: 10,
             },
+            monitor_id: 1,
             active_app: None,
             window_title: None,
             source_window: None,
@@ -1226,6 +1354,22 @@ mod tests {
         let captures = state.captures.lock().unwrap();
         assert!(captures.get("capture-a").is_none());
         assert_eq!(captures.get("capture-b").unwrap().png, vec![2]);
+    }
+
+    #[test]
+    fn chooses_secondary_display_and_maps_negative_origin() {
+        let displays = vec![
+            DisplayInfo { id: 1, bounds: CaptureBounds { x: 0, y: 0, width: 1920, height: 1080 },
+                primary: true, scale_factor: 1.0 },
+            DisplayInfo { id: 2, bounds: CaptureBounds { x: -2560, y: -100, width: 2560, height: 1440 },
+                primary: false, scale_factor: 1.5 }
+        ];
+        assert_eq!(choose_display(&displays, None).unwrap(), 1);
+        assert_eq!(choose_display(&displays, Some(2)).unwrap(), 2);
+        assert!(choose_display(&displays, Some(99)).is_err());
+        let rect = global_bounds(&displays[1].bounds,
+            &CaptureBounds { x: 120, y: 200, width: 300, height: 150 });
+        assert_eq!((rect.x, rect.y, rect.width, rect.height), (-2440, 100, 300, 150));
     }
 
     #[test]

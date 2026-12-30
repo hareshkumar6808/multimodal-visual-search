@@ -7,6 +7,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from services.orchestrator.platform_context import reported_tokens
 from services.orchestrator.providers.base import Provider, ProviderError
 
 
@@ -29,7 +30,8 @@ class OpenAICompatibleProvider(Provider):
     ) -> None:
         super().__init__(
             daily_budget=daily_budget,
-            is_cloud=name != "local",
+            is_cloud=name != "local"
+            or (urlparse(base_url or "").hostname not in {None, "localhost", "127.0.0.1", "::1"}),
             family=family,
             preferred_experts=preferred_experts,
         )
@@ -43,7 +45,9 @@ class OpenAICompatibleProvider(Provider):
         self.temperature = temperature
         self.transport_provided = transport is not None
         request_timeout = httpx.Timeout(timeout, connect=min(timeout, 3.0))
-        self.client = httpx.AsyncClient(timeout=request_timeout, transport=transport)
+        self.client = httpx.AsyncClient(
+            timeout=request_timeout, transport=transport, trust_env=self.is_cloud
+        )
 
     @property
     def configured(self) -> bool:
@@ -95,7 +99,12 @@ class OpenAICompatibleProvider(Provider):
         if response.is_error:
             raise ProviderError(f"Provider {self.name} returned HTTP {response.status_code}")
         try:
-            return str(response.json()["choices"][0]["message"]["content"])
+            data = response.json()
+            usage = data.get("usage") or {}
+            count = usage.get("total_tokens")
+            if isinstance(count, int) and count >= 0:
+                reported_tokens.set(count)
+            return str(data["choices"][0]["message"]["content"])
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             raise ProviderError(f"Provider {self.name} returned an invalid response") from exc
 
@@ -141,7 +150,14 @@ class OpenAICompatibleProvider(Provider):
                     if data == "[DONE]":
                         break
                     try:
-                        delta = json.loads(data)["choices"][0]["delta"].get("content")
+                        packet = json.loads(data)
+                        count = (packet.get("usage") or {}).get("total_tokens")
+                        if isinstance(count, int) and count >= 0:
+                            reported_tokens.set(count)
+                        choices = packet.get("choices", [])
+                        if not choices and packet.get("usage"):
+                            continue
+                        delta = choices[0]["delta"].get("content")
                     except (KeyError, IndexError, TypeError, ValueError) as exc:
                         raise ProviderError(
                             f"Provider {self.name} returned an invalid stream"

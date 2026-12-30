@@ -5,6 +5,7 @@ from time import perf_counter
 
 from services.orchestrator.config import Settings
 from services.orchestrator.experts import Expert
+from services.orchestrator.platform_context import provider_attempt, reported_tokens
 from services.orchestrator.providers.base import Provider, ProviderError, ProviderResult
 from services.orchestrator.providers.gemini import GeminiProvider
 from services.orchestrator.providers.openai_compatible import OpenAICompatibleProvider
@@ -208,10 +209,18 @@ class ProviderRegistry:
             attempts = 2 if provider.is_cloud else 1
             for attempt in range(attempts):
                 attempt_started = perf_counter()
+                reported_tokens.set(None)
                 try:
                     result = await provider.generate(
                         provider_prompt, image_bytes if send_image else None, mime_type
                     )
+                    if recorder := provider_attempt.get():
+                        recorder(
+                            provider.name,
+                            True,
+                            round((perf_counter() - attempt_started) * 1000),
+                            reported_tokens.get(),
+                        )
                     if self.performance:
                         self.performance.record(
                             provider.name,
@@ -227,6 +236,13 @@ class ProviderRegistry:
                         )
                     return provider.name, result, failures, cloud_image_uploaded
                 except ProviderError as exc:
+                    if recorder := provider_attempt.get():
+                        recorder(
+                            provider.name,
+                            False,
+                            round((perf_counter() - attempt_started) * 1000),
+                            reported_tokens.get(),
+                        )
                     if self.performance:
                         self.performance.record(
                             provider.name,
@@ -236,13 +252,11 @@ class ProviderRegistry:
                         )
                     retrying = attempt + 1 < attempts
                     logger.warning(
-                        "provider_failed request_id=%s provider=%s category=%s "
-                        "retrying=%s error=%s",
+                        "provider_failed request_id=%s provider=%s category=%s retrying=%s",
                         request_id,
                         provider.name,
                         type(exc).__name__,
                         retrying,
-                        exc,
                     )
                     if retrying:
                         if on_progress:
@@ -318,6 +332,7 @@ class ProviderRegistry:
             attempts = 2 if provider.is_cloud else 1
             for attempt in range(attempts):
                 provider_started = perf_counter()
+                reported_tokens.set(None)
                 emitted = False
                 try:
                     yield ProviderStreamEvent("progress", provider=provider.name)
@@ -339,6 +354,8 @@ class ProviderRegistry:
                     if not emitted:
                         raise ProviderError(f"Provider {provider.name} returned an empty stream")
                     total = (perf_counter() - provider_started) * 1000
+                    if recorder := provider_attempt.get():
+                        recorder(provider.name, True, round(total), reported_tokens.get())
                     yield ProviderStreamEvent(
                         "done",
                         provider=provider.name,
@@ -349,15 +366,21 @@ class ProviderRegistry:
                     )
                     return
                 except Exception as exc:
+                    if recorder := provider_attempt.get():
+                        recorder(
+                            provider.name,
+                            False,
+                            round((perf_counter() - provider_started) * 1000),
+                            reported_tokens.get(),
+                        )
                     if emitted:
                         raise StreamInterruptedError(
-                            f"{provider.name} stream interrupted after partial output: {exc}"
+                            f"{provider.name} stream interrupted after partial output"
                         ) from exc
                     if attempt + 1 < attempts:
                         logger.warning(
-                            "provider_stream_failed provider=%s retrying=true error=%s",
+                            "provider_stream_failed provider=%s retrying=true",
                             provider.name,
-                            exc,
                         )
                         continue
                     failed.append(provider.name)

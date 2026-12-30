@@ -5,6 +5,7 @@ from urllib.parse import quote
 
 import httpx
 
+from services.orchestrator.platform_context import reported_tokens
 from services.orchestrator.providers.base import Provider, ProviderError
 
 
@@ -63,7 +64,11 @@ class GeminiProvider(Provider):
         if response.is_error:
             raise ProviderError(f"Provider gemini returned HTTP {response.status_code}")
         try:
-            return str(response.json()["candidates"][0]["content"]["parts"][0]["text"])
+            data = response.json()
+            count = (data.get("usageMetadata") or {}).get("totalTokenCount")
+            if isinstance(count, int) and count >= 0:
+                reported_tokens.set(count)
+            return str(data["candidates"][0]["content"]["parts"][0]["text"])
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             raise ProviderError("Provider gemini returned an invalid response") from exc
 
@@ -110,6 +115,11 @@ class GeminiProvider(Provider):
                     continue
                 try:
                     data = json.loads(line[5:].strip())
+                    count = (data.get("usageMetadata") or {}).get("totalTokenCount")
+                    if isinstance(count, int) and count >= 0:
+                        reported_tokens.set(count)
+                    if not data.get("candidates") and data.get("usageMetadata"):
+                        continue
                     text = data["candidates"][0]["content"]["parts"][0].get("text")
                 except (KeyError, IndexError, TypeError, ValueError) as exc:
                     self.stats.failures += 1

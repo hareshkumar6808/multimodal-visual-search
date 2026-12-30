@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Check, ChevronDown, CircleAlert, LoaderCircle } from "lucide-react";
+import { RegionOverlay } from "./RegionOverlay";
 import type { AnalyzeResponse, TraceEvent } from "../types/api";
 
 function TraceIcon({ event }: { event: TraceEvent }) {
@@ -12,7 +13,7 @@ function label(stage: string) {
   return stage.replaceAll("_", " ").replace(/^./, (character) => character.toUpperCase());
 }
 
-export function TracePanel({ response }: { response: AnalyzeResponse }) {
+export function TracePanel({ response, imageUrl }: { response: AnalyzeResponse; imageUrl?: string }) {
   const [open, setOpen] = useState(false);
   const leafExpert = response.route.leaf_route
     ?? (response.route.sub_expert ? `${response.mir_summary.primary_modality}/${response.route.sub_expert}` : response.route.expert);
@@ -41,6 +42,15 @@ export function TracePanel({ response }: { response: AnalyzeResponse }) {
             <div><dt>Cloud image</dt><dd>{response.metrics.cloud_image_uploaded ? "Uploaded" : "Not uploaded"}</dd></div>
             <div><dt>API calls</dt><dd>{response.metrics.api_calls}</dd></div>
           </dl>
+          {response.sources?.length ? <section><strong>Document evidence</strong>{response.sources.map((source) => <small key={source.file_id + ":" + source.ordinal}>{source.name} · chunk {source.ordinal+1}</small>)}</section> : null}
+          {response.region_summaries?.length ? <section><strong>Detected regions</strong>
+            {response.region_summaries.map((region) => <dl className="trace-facts" key={region.id}>
+              <div><dt>Region</dt><dd>{region.id}</dd></div>
+              {Object.entries({ Modality: region.modality, Confidence: region.confidence, Bounds: region.bbox ? JSON.stringify(region.bbox) : undefined, VDS: region.vds_score, Representation: region.representation, Expert: region.expert, Route: region.routing_decision, Provider: region.provider, Status: region.execution_status, "Latency (ms)": region.latency_ms, Failure: region.failure }).filter(([,value]) => value != null).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{String(value)}</dd></div>)}
+            </dl>)}
+            {imageUrl && <RegionOverlay imageUrl={imageUrl} regions={response.region_summaries} />}
+            <small>Global route shown above; region execution is reported only when provided.</small>
+          </section> : null}
         </div>
       )}
     </section>

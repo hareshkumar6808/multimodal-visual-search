@@ -1,8 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { BackendHealth, CaptureBounds, CaptureFrame, CaptureResult, SelectionMode } from "../types/api";
+import type { BackendHealth, CaptureBounds, CaptureFrame, CaptureResult, DisplayInfo, SelectionMode } from "../types/api";
 
 export const desktopBridge = {
-  beginRectangleCapture: () => invoke<CaptureFrame>("begin_rectangle_capture"),
+  beginRectangleCapture: (monitorId?: number) => invoke<CaptureFrame>("begin_rectangle_capture", { monitorId }),
+  listDisplays: () => invoke<DisplayInfo[]>("list_displays"),
+  openTextChat: () => invoke<void>("open_text_chat"),
   captureFullscreen: (captureId: string) => invoke<CaptureResult>("finalize_fullscreen_capture", { captureId }),
   finalizeRectangle: (captureId: string, bounds: CaptureBounds) =>
     invoke<CaptureResult>("finalize_rectangle_capture", { captureId, bounds }),
